@@ -7,14 +7,16 @@ from zoneinfo import ZoneInfo
 
 import qrcode
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
+from aiogram.types import (BotCommand, BufferedInputFile, CallbackQuery, ErrorEvent,
+                           InlineKeyboardButton, InlineKeyboardMarkup, Message)
 from dotenv import load_dotenv
-from telethon import TelegramClient
-from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
+from telethon import TelegramClient, utils
+from telethon.errors import (PasswordHashInvalidError, RPCError,
+                             SessionPasswordNeededError)
 from telethon.sessions import StringSession
 
 from cleaner import Plan, admin_channels, execute_plan, make_plan
@@ -27,7 +29,8 @@ TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow"))
 # Кто может пользоваться ботом (через запятую). Пусто — все.
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("cleaner-bot")
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
@@ -35,6 +38,7 @@ clients: dict[int, TelegramClient] = {}   # вошедшие аккаунты (�
 pending: dict[int, TelegramClient] = {}   # ждут облачный пароль
 plans: dict[int, Plan] = {}
 login_tasks: dict[int, asyncio.Task] = {}
+busy: set[int] = set()                    # у кого сейчас идёт сбор/удаление
 
 
 class Login(StatesGroup):
@@ -50,12 +54,45 @@ MAIN_GUEST = kb([[("🔑 Добавить аккаунт", "login")]])
 MAIN_USER = kb([[("📢 Выбрать канал", "channels")], [("🚪 Выйти из аккаунта", "logout")]])
 
 
+def new_client() -> TelegramClient:
+    # device_model — так сессия будет подписана в «Устройствах» Telegram
+    return TelegramClient(StringSession(), API_ID, API_HASH,
+                          device_model="Channel Cleaner Bot", app_version="1.0")
+
+
+async def safe_edit(msg: Message, text: str, **kw):
+    try:
+        await msg.edit_text(text, **kw)
+    except TelegramBadRequest as e:  # «message is not modified» и т.п.
+        if "not modified" not in str(e):
+            await msg.answer(text, **kw)
+
+
+async def safe_delete(msg: Message | None):
+    if msg:
+        try:
+            await msg.delete()
+        except TelegramBadRequest:
+            pass
+
+
 @dp.message.outer_middleware()
 @dp.callback_query.outer_middleware()
 async def access(handler, event, data):
-    if ALLOWED and event.from_user.id not in ALLOWED:
+    if ALLOWED and (not event.from_user or event.from_user.id not in ALLOWED):
         return
     return await handler(event, data)
+
+
+@dp.errors()
+async def on_error(event: ErrorEvent):
+    log.exception("Ошибка в обработчике", exc_info=event.exception)
+    upd = event.update
+    chat_id = (upd.message and upd.message.chat.id) or \
+              (upd.callback_query and upd.callback_query.message and
+               upd.callback_query.message.chat.id)
+    if chat_id:
+        await bot.send_message(chat_id, f"⚠️ Ошибка: {event.exception}\nПопробуй ещё раз: /start")
 
 
 @dp.message(CommandStart())
@@ -66,29 +103,37 @@ async def start(msg: Message, state: FSMContext):
     else:
         await msg.answer(
             "Привет! Бот чистит канал: в каждом дне оставляет выбранное число случайных "
-            "постов, остальное удаляет.\n\nСначала подключи аккаунт админа канала.",
+            "постов (от 1 до 10), остальное удаляет.\n\n"
+            "Сначала подключи аккаунт админа канала.",
             reply_markup=MAIN_GUEST)
+
+
+@dp.message(Command("logout"))
+async def cmd_logout(msg: Message, state: FSMContext):
+    await state.clear()
+    await do_logout(msg.from_user.id)
+    await msg.answer("Вышел из аккаунта, сессия удалена.", reply_markup=MAIN_GUEST)
 
 
 # ---------- вход по QR ----------
 
 def qr_png(url: str) -> bytes:
     buf = io.BytesIO()
-    qrcode.make(url).save(buf, format="PNG")
+    qrcode.make(url, box_size=8, border=2).save(buf, format="PNG")
     return buf.getvalue()
 
 
 async def qr_flow(uid: int, chat_id: int, state: FSMContext):
-    client = TelegramClient(StringSession(), API_ID, API_HASH)
-    await client.connect()
-    qr = await client.qr_login()
+    client = new_client()
     photo_msg = None
     try:
+        await client.connect()
+        qr = await client.qr_login()
+        caption = ("Отсканируй QR в Telegram на телефоне:\n"
+                   "Настройки → Устройства → Подключить устройство.\n\n"
+                   "Код обновляется сам, на вход ~3 минуты.")
         for _ in range(6):  # QR живёт ~30 сек, обновляем до 6 раз
-            caption = ("Отсканируй QR в Telegram:\nНастройки → Устройства → "
-                       "Подключить устройство.\nКод обновляется автоматически.")
-            if photo_msg:
-                await photo_msg.delete()
+            await safe_delete(photo_msg)
             photo_msg = await bot.send_photo(
                 chat_id, BufferedInputFile(qr_png(qr.url), "qr.png"), caption=caption)
             try:
@@ -97,27 +142,35 @@ async def qr_flow(uid: int, chat_id: int, state: FSMContext):
             except asyncio.TimeoutError:
                 await qr.recreate()
         else:
-            await photo_msg.delete()
+            await safe_delete(photo_msg)
             await client.disconnect()
             await bot.send_message(chat_id, "Время вышло. Попробуй ещё раз.",
                                    reply_markup=MAIN_GUEST)
             return
     except SessionPasswordNeededError:
-        await photo_msg.delete()
+        await safe_delete(photo_msg)
         pending[uid] = client
         await state.set_state(Login.password)
-        await bot.send_message(chat_id, "На аккаунте облачный пароль. Отправь его сюда "
-                                        "(сообщение сразу удалю).")
+        await bot.send_message(chat_id, "🔒 На аккаунте облачный пароль. Отправь его сюда "
+                                        "(сообщение с паролем сразу удалю).")
         return
-    await photo_msg.delete()
+    except Exception as e:
+        log.exception("QR-вход не удался")
+        await safe_delete(photo_msg)
+        await client.disconnect()
+        await bot.send_message(chat_id, f"Не получилось войти: {e}", reply_markup=MAIN_GUEST)
+        return
+    await safe_delete(photo_msg)
     await finish_login(uid, chat_id, client)
 
 
 async def finish_login(uid: int, chat_id: int, client: TelegramClient):
+    if old := clients.pop(uid, None):
+        await old.disconnect()
     clients[uid] = client
     me = await client.get_me()
-    await bot.send_message(chat_id, f"✅ Вошёл как {me.first_name} (@{me.username or '—'})",
-                           reply_markup=MAIN_USER)
+    name = f"{me.first_name or ''} (@{me.username})" if me.username else (me.first_name or "")
+    await bot.send_message(chat_id, f"✅ Вошёл как {name}", reply_markup=MAIN_USER)
 
 
 @dp.callback_query(F.data == "login")
@@ -127,7 +180,7 @@ async def cb_login(cq: CallbackQuery, state: FSMContext):
     if uid in clients:
         return await cq.message.answer("Аккаунт уже подключён.", reply_markup=MAIN_USER)
     if (t := login_tasks.get(uid)) and not t.done():
-        return
+        return await cq.message.answer("QR уже отправлен выше, отсканируй его.")
     login_tasks[uid] = asyncio.create_task(qr_flow(uid, cq.message.chat.id, state))
 
 
@@ -135,7 +188,7 @@ async def cb_login(cq: CallbackQuery, state: FSMContext):
 async def got_password(msg: Message, state: FSMContext):
     uid = msg.from_user.id
     pwd = msg.text or ""
-    await msg.delete()
+    await safe_delete(msg)
     client = pending.get(uid)
     if not client:
         await state.clear()
@@ -143,19 +196,29 @@ async def got_password(msg: Message, state: FSMContext):
     try:
         await client.sign_in(password=pwd)
     except PasswordHashInvalidError:
-        return await msg.answer("Неверный пароль, попробуй ещё раз.")
+        return await msg.answer("❌ Неверный пароль, попробуй ещё раз.")
     pending.pop(uid, None)
     await state.clear()
     await finish_login(uid, msg.chat.id, client)
 
 
+async def do_logout(uid: int):
+    plans.pop(uid, None)
+    for store in (clients, pending):
+        client = store.pop(uid, None)
+        if client:
+            try:
+                await client.log_out()  # сессия пропадает и из «Устройств» в Telegram
+            except Exception:
+                await client.disconnect()
+
+
 @dp.callback_query(F.data == "logout")
 async def cb_logout(cq: CallbackQuery):
     await cq.answer()
-    client = clients.pop(cq.from_user.id, None)
-    plans.pop(cq.from_user.id, None)
-    if client:
-        await client.log_out()  # сессия удаляется и из «Устройств» в Telegram
+    if cq.from_user.id in busy:
+        return await cq.message.answer("Сейчас идёт удаление, дождись окончания.")
+    await do_logout(cq.from_user.id)
     await cq.message.answer("Вышел из аккаунта, сессия удалена.", reply_markup=MAIN_GUEST)
 
 
@@ -165,6 +228,9 @@ async def need_client(cq: CallbackQuery) -> TelegramClient | None:
     client = clients.get(cq.from_user.id)
     if not client:
         await cq.message.answer("Сначала подключи аккаунт.", reply_markup=MAIN_GUEST)
+    elif cq.from_user.id in busy:
+        await cq.message.answer("Подожди, предыдущая операция ещё идёт.")
+        return None
     return client
 
 
@@ -175,9 +241,10 @@ async def cb_channels(cq: CallbackQuery):
         return
     chans = await admin_channels(client)
     if not chans:
-        return await cq.message.answer("Не нашёл каналов, где этот аккаунт может удалять посты.",
-                                       reply_markup=MAIN_USER)
-    rows = [[(c.title[:40], f"ch:{c.id}")] for c in chans[:40]]
+        return await cq.message.answer(
+            "Не нашёл каналов, где этот аккаунт может удалять посты.", reply_markup=MAIN_USER)
+    # get_peer_id даёт «помеченный» id вида -100…, по нему Telethon точно найдёт канал
+    rows = [[(c.title[:40], f"ch:{utils.get_peer_id(c)}")] for c in chans[:50]]
     await cq.message.answer("Выбери канал:", reply_markup=kb(rows))
 
 
@@ -186,65 +253,93 @@ async def cb_channel(cq: CallbackQuery):
     await cq.answer()
     ch = cq.data.split(":")[1]
     nums = [(str(n), f"keep:{ch}:{n}") for n in range(1, 11)]
-    await cq.message.edit_text("Сколько постов оставлять в каждом дне?",
-                               reply_markup=kb([nums[:5], nums[5:]]))
+    await safe_edit(cq.message, "Сколько постов оставлять в каждом дне?",
+                    reply_markup=kb([nums[:5], nums[5:], [("⬅️ Назад", "channels")]]))
 
 
 @dp.callback_query(F.data.startswith("keep:"))
 async def cb_keep(cq: CallbackQuery):
     await cq.answer()
+    uid = cq.from_user.id
     if not (client := await need_client(cq)):
         return
     _, ch, n = cq.data.split(":")
-    await cq.message.edit_text("⏳ Собираю посты канала, это может занять минуту…")
-    plan = await make_plan(client, int(ch), int(n), TZ)
-    plans[cq.from_user.id] = plan
-    text = (f"📊 Пробный прогон (оставлять по {plan.keep_per_day} в день):\n\n"
+    busy.add(uid)
+    try:
+        await safe_edit(cq.message, "⏳ Собираю посты канала, это может занять минуту…")
+        plan = await make_plan(client, int(ch), int(n), TZ)
+    except RPCError as e:
+        return await safe_edit(cq.message, f"Не удалось прочитать канал: {e}",
+                               reply_markup=MAIN_USER)
+    finally:
+        busy.discard(uid)
+    plans[uid] = plan
+    text = (f"📊 Пробный прогон «{plan.title}»\n"
+            f"Оставлять по {plan.keep_per_day} в день\n\n"
             f"Всего постов: {plan.total_posts} за {plan.days} дн.\n"
             f"Останется: {plan.keep_posts}\n"
             f"Удалится: {plan.delete_posts}\n\n"
             "Альбом считается одним постом. Дни, где постов и так мало, не трогаются.\n"
             "⚠️ Удаление необратимо.")
     if plan.delete_posts == 0:
-        return await cq.message.edit_text(text + "\n\nУдалять нечего.", reply_markup=MAIN_USER)
-    await cq.message.edit_text(text, reply_markup=kb([
-        [("🗑 Удалить", "confirm")], [("🔄 Другое число", f"ch:{ch}"), ("Отмена", "cancel")]]))
+        return await safe_edit(cq.message, text + "\n\nУдалять нечего.", reply_markup=MAIN_USER)
+    await safe_edit(cq.message, text, reply_markup=kb([
+        [("🗑 Удалить", "confirm")],
+        [("🎲 Перемешать", f"keep:{ch}:{n}"), ("🔢 Другое число", f"ch:{ch}")],
+        [("Отмена", "cancel")]]))
 
 
 @dp.callback_query(F.data == "cancel")
 async def cb_cancel(cq: CallbackQuery):
     await cq.answer()
     plans.pop(cq.from_user.id, None)
-    await cq.message.edit_text("Отменено.", reply_markup=MAIN_USER)
+    await safe_edit(cq.message, "Отменено.", reply_markup=MAIN_USER)
 
 
 @dp.callback_query(F.data == "confirm")
 async def cb_confirm(cq: CallbackQuery):
     await cq.answer()
+    uid = cq.from_user.id
     if not (client := await need_client(cq)):
         return
-    plan = plans.pop(cq.from_user.id, None)
+    plan = plans.pop(uid, None)
     if not plan:
-        return await cq.message.edit_text("План устарел, выбери канал заново.",
-                                          reply_markup=MAIN_USER)
+        return await safe_edit(cq.message, "План устарел, выбери канал заново.",
+                               reply_markup=MAIN_USER)
     msg = cq.message
-    await msg.edit_text("🗑 Удаляю…")
+    await safe_edit(msg, "🗑 Удаляю… 0%")
     last = [0]
 
     async def progress(done, total):
         pct = done * 100 // total
-        if pct - last[0] >= 10 or done == total:
+        if pct - last[0] >= 10 and done < total:
             last[0] = pct
-            await msg.edit_text(f"🗑 Удаляю… {done}/{total} ({pct}%)")
+            await safe_edit(msg, f"🗑 Удаляю… {done}/{total} сообщений ({pct}%)")
 
-    await execute_plan(client, plan, progress)
+    busy.add(uid)
+    try:
+        await execute_plan(client, plan, progress)
+    except RPCError as e:
+        log.exception("Удаление прервано")
+        return await msg.answer(f"⚠️ Удаление прервалось: {e}\nЧасть постов уже удалена. "
+                                "Можно выбрать канал заново и продолжить.",
+                                reply_markup=MAIN_USER)
+    finally:
+        busy.discard(uid)
+    await safe_edit(msg, "🗑 Удаление завершено.")
     await msg.answer(f"✅ Готово! Удалено постов: {plan.delete_posts}, осталось: "
-                     f"{plan.keep_posts}.\n\nНе забудь выйти из аккаунта, если больше не нужно.",
+                     f"{plan.keep_posts}.\n\nЕсли бот больше не нужен — выйди из аккаунта.",
                      reply_markup=MAIN_USER)
 
 
 async def main():
-    await dp.start_polling(bot)
+    await bot.set_my_commands([BotCommand(command="start", description="Меню"),
+                               BotCommand(command="logout", description="Выйти из аккаунта")])
+    try:
+        await dp.start_polling(bot)
+    finally:
+        for c in list(clients.values()) + list(pending.values()):
+            await c.disconnect()
 
 
 if __name__ == "__main__":

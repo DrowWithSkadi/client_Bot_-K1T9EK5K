@@ -15,6 +15,7 @@ from telethon.tl.types import Channel
 class Plan:
     channel_id: int
     keep_per_day: int
+    title: str = ""
     total_posts: int = 0      # постов (альбом = 1 пост)
     days: int = 0
     keep_posts: int = 0
@@ -74,7 +75,9 @@ async def make_plan(client: TelegramClient, channel_id: int, keep_per_day: int,
         if m.action is not None:  # служебные сообщения (смена названия и т.п.) не трогаем
             continue
         msgs.append((m.id, m.date, m.grouped_id))
-    return build_plan(msgs, keep_per_day, tz, channel_id)
+    plan = build_plan(msgs, keep_per_day, tz, channel_id)
+    plan.title = getattr(entity, "title", "")
+    return plan
 
 
 async def execute_plan(client: TelegramClient, plan: Plan, on_progress=None) -> int:
