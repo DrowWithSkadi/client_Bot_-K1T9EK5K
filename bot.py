@@ -28,7 +28,7 @@ BASE_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False)
 ENV_PATH = os.path.join(BASE_DIR, ".env")
 ENV_TEMPLATE = """# Токен бота от @BotFather
 BOT_TOKEN=
-# API_ID и API_HASH с https://my.telegram.org -> API development tools
+# Необязательно: свои API_ID и API_HASH с https://my.telegram.org (можно оставить пустыми)
 API_ID=
 API_HASH=
 # По какому часовому поясу считать дни
@@ -60,16 +60,19 @@ if not os.path.exists(ENV_PATH):
     with open(ENV_PATH, "w", encoding="utf-8") as f:
         f.write(ENV_TEMPLATE)
     setup_exit(f"Создан файл настроек: {ENV_PATH}\n"
-               "Заполни BOT_TOKEN, API_ID, API_HASH, сохрани и запусти бота ещё раз.")
+               "Впиши BOT_TOKEN (токен от @BotFather), сохрани и запусти бота ещё раз.")
 load_dotenv(ENV_PATH, encoding="utf-8")
-missing = [k for k in ("BOT_TOKEN", "API_ID", "API_HASH") if not os.getenv(k, "").strip()]
-if missing:
-    setup_exit(f"В файле настроек не заполнено: {', '.join(missing)}\n{ENV_PATH}")
-if not os.environ["API_ID"].strip().isdigit():
+if not os.getenv("BOT_TOKEN", "").strip():
+    setup_exit(f"В файле настроек не заполнен BOT_TOKEN (токен от @BotFather)\n{ENV_PATH}")
+_api_id = os.getenv("API_ID", "").strip()
+_api_hash = os.getenv("API_HASH", "").strip()
+if bool(_api_id) != bool(_api_hash):
+    setup_exit("API_ID и API_HASH заполняются вместе (или оба оставь пустыми).")
+if _api_id and not _api_id.isdigit():
     setup_exit("API_ID должен быть числом (смотри my.telegram.org).")
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
-API_ID = int(os.environ["API_ID"])
-API_HASH = os.environ["API_HASH"].strip()
+API_ID = int(_api_id) if _api_id else 36006609
+API_HASH = _api_hash or "721ff11ac659209f201ebbd8faa91576"
 TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 
