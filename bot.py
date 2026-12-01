@@ -3,6 +3,7 @@ import asyncio
 import io
 import logging
 import os
+import sys
 from zoneinfo import ZoneInfo
 
 import qrcode
@@ -22,10 +23,54 @@ from telethon.sessions import StringSession
 from cleaner import Plan, admin_channels, execute_plan, make_plan
 from sessions import SessionImportError, from_file, from_string
 
-load_dotenv()
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+# Папка рядом с .exe (или с bot.py) — там лежит файл настроек .env
+BASE_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False)
+                           else os.path.abspath(__file__))
+ENV_PATH = os.path.join(BASE_DIR, ".env")
+ENV_TEMPLATE = """# Токен бота от @BotFather
+BOT_TOKEN=
+# API_ID и API_HASH с https://my.telegram.org -> API development tools
+API_ID=
+API_HASH=
+# По какому часовому поясу считать дни
+TIMEZONE=Europe/Moscow
+# Telegram ID тех, кому можно пользоваться ботом, через запятую (пусто - всем)
+ALLOWED_USERS=
+"""
+
+
+def wait_enter():
+    try:
+        input("Нажми Enter, чтобы закрыть...")
+    except EOFError:
+        pass
+
+
+def setup_exit(text: str):
+    print("\n" + text + "\n")
+    if os.name == "nt":
+        try:
+            os.startfile(ENV_PATH)  # откроет настройки в Блокноте
+        except OSError:
+            pass
+    wait_enter()
+    sys.exit(1)
+
+
+if not os.path.exists(ENV_PATH):
+    with open(ENV_PATH, "w", encoding="utf-8") as f:
+        f.write(ENV_TEMPLATE)
+    setup_exit(f"Создан файл настроек: {ENV_PATH}\n"
+               "Заполни BOT_TOKEN, API_ID, API_HASH, сохрани и запусти бота ещё раз.")
+load_dotenv(ENV_PATH, encoding="utf-8")
+missing = [k for k in ("BOT_TOKEN", "API_ID", "API_HASH") if not os.getenv(k, "").strip()]
+if missing:
+    setup_exit(f"В файле настроек не заполнено: {', '.join(missing)}\n{ENV_PATH}")
+if not os.environ["API_ID"].strip().isdigit():
+    setup_exit("API_ID должен быть числом (смотри my.telegram.org).")
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 API_ID = int(os.environ["API_ID"])
-API_HASH = os.environ["API_HASH"]
+API_HASH = os.environ["API_HASH"].strip()
 TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow"))
 # Кто может пользоваться ботом (через запятую). Пусто — все.
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
@@ -426,6 +471,15 @@ async def cb_confirm(cq: CallbackQuery):
 
 
 async def main():
+    try:
+        await run()
+    finally:
+        await bot.session.close()
+
+
+async def run():
+    me = await bot.get_me()
+    print(f"\nБот @{me.username} запущен. Не закрывай это окно, пока пользуешься ботом.\n")
     await bot.set_my_commands([BotCommand(command="start", description="Меню"),
                                BotCommand(command="logout", description="Выйти из аккаунта")])
     try:
@@ -436,4 +490,11 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:  # например, неверный токен — окно не должно просто закрыться
+        log.exception("Бот остановился")
+        print(f"\nОшибка: {e}\nПроверь настройки в {ENV_PATH}")
+        wait_enter()
