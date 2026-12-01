@@ -1,6 +1,4 @@
-﻿# Первый запуск: скачивает портативный Python с python.org в папку .python
-# и ставит библиотеки. В систему ничего не устанавливается.
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # иначе загрузка в PowerShell 5 очень медленная
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -18,7 +16,6 @@ try {
     Expand-Archive $zip $py -Force
     Remove-Item $zip -Force
 
-    # Разрешаем site-packages и импорт файлов бота из папки выше (..)
     $pth = Get-ChildItem $py -Filter 'python*._pth' | Select-Object -First 1
     $stdlib = (Get-ChildItem $py -Filter 'python3*.zip' | Select-Object -First 1).Name
     Set-Content $pth.FullName "$stdlib`r`n.`r`n..`r`nimport site" -Encoding Ascii
@@ -29,8 +26,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'не удалось установить pip' }
 
     Write-Host 'Устанавливаю библиотеки бота (1-2 минуты)...' -ForegroundColor Cyan
-    # Портативный Python игнорирует PYTHONPATH, поэтому обычная изолированная сборка
-    # пакетов (нужна для pyaes из Telethon) не работает — ставим setuptools заранее
     & (Join-Path $py 'python.exe') -m pip install -q --no-warn-script-location setuptools wheel
     if ($LASTEXITCODE -ne 0) { throw 'не удалось установить setuptools' }
     & (Join-Path $py 'python.exe') -m pip install -q --no-warn-script-location --no-build-isolation -r (Join-Path $dir 'requirements.txt')

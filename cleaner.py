@@ -1,4 +1,3 @@
-"""Логика: собрать посты канала, решить, что оставить, и удалить остальное."""
 import asyncio
 import random
 from collections import defaultdict
@@ -16,16 +15,15 @@ class Plan:
     channel_id: int
     keep_per_day: int
     title: str = ""
-    token: str = ""           # чтобы кнопка «Удалить» запускала именно этот план
-    total_posts: int = 0      # постов (альбом = 1 пост)
+    token: str = ""
+    total_posts: int = 0
     days: int = 0
     keep_posts: int = 0
     delete_posts: int = 0
-    delete_ids: list[int] = field(default_factory=list)  # id сообщений на удаление
+    delete_ids: list[int] = field(default_factory=list)
 
 
 async def admin_channels(client: TelegramClient) -> list[Channel]:
-    """Каналы, где аккаунт может удалять посты."""
     result = []
     async for dialog in client.iter_dialogs():
         ent = dialog.entity
@@ -38,13 +36,7 @@ async def admin_channels(client: TelegramClient) -> list[Channel]:
 
 def build_plan(messages, keep_per_day: int, tz: ZoneInfo, channel_id: int = 0,
                rng: random.Random | None = None) -> Plan:
-    """messages: итерируемое из (id, datetime, grouped_id | None).
-
-    Альбом (сообщения с одним grouped_id) считается одним постом.
-    В каждом дне случайно оставляем keep_per_day постов, остальные — в удаление.
-    """
     rng = rng or random.SystemRandom()
-    # день -> пост-ключ -> [id сообщений]
     days: dict[date, dict[object, list[int]]] = defaultdict(lambda: defaultdict(list))
     for msg_id, dt, grouped_id in messages:
         day = dt.astimezone(tz).date()
@@ -73,7 +65,7 @@ async def make_plan(client: TelegramClient, channel_id: int, keep_per_day: int,
     entity = await client.get_entity(channel_id)
     msgs = []
     async for m in client.iter_messages(entity):
-        if m.action is not None:  # служебные сообщения (смена названия и т.п.) не трогаем
+        if m.action is not None:
             continue
         msgs.append((m.id, m.date, m.grouped_id))
     plan = build_plan(msgs, keep_per_day, tz, channel_id)
@@ -82,7 +74,6 @@ async def make_plan(client: TelegramClient, channel_id: int, keep_per_day: int,
 
 
 async def execute_plan(client: TelegramClient, plan: Plan, on_progress=None) -> int:
-    """Удаляет пачками по 100. Возвращает число удалённых сообщений."""
     entity = await client.get_entity(plan.channel_id)
     done = 0
     ids = plan.delete_ids

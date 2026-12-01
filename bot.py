@@ -1,4 +1,3 @@
-"""Telegram-бот: вход в аккаунт админа по QR, выбор канала, чистка постов."""
 import asyncio
 import io
 import logging
@@ -24,7 +23,6 @@ from telethon.sessions import StringSession
 from cleaner import Plan, admin_channels, execute_plan, make_plan
 from sessions import SessionImportError, from_file, from_string
 
-# Папка рядом с .exe (или с bot.py) — там лежит файл настроек .env
 BASE_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False)
                            else os.path.abspath(__file__))
 ENV_PATH = os.path.join(BASE_DIR, ".env")
@@ -50,7 +48,7 @@ def wait_enter():
 def setup_exit(text: str):
     print("\n" + text + "\n")
     if os.name == "nt":
-        try:  # у .env нет программы по умолчанию — открываем прямо Блокнотом
+        try:
             subprocess.Popen(["notepad.exe", ENV_PATH])
         except OSError:
             pass
@@ -73,7 +71,6 @@ BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"].strip()
 TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow"))
-# Кто может пользоваться ботом (через запятую). Пусто — все.
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -81,12 +78,12 @@ log = logging.getLogger("cleaner-bot")
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
-clients: dict[int, TelegramClient] = {}   # вошедшие аккаунты (только в памяти)
-pending: dict[int, TelegramClient] = {}   # ждут облачный пароль
+clients: dict[int, TelegramClient] = {}
+pending: dict[int, TelegramClient] = {}
 plans: dict[int, Plan] = {}
 login_tasks: dict[int, asyncio.Task] = {}
-busy: set[int] = set()                    # у кого сейчас идёт сбор/удаление
-imported: set[int] = set()                # вошли загруженной сессией (её не завершаем)
+busy: set[int] = set()
+imported: set[int] = set()
 
 
 class Login(StatesGroup):
@@ -105,7 +102,6 @@ MAIN_USER = kb([[("📢 Выбрать канал", "channels")], [("🚪 Вый
 
 
 def new_client(session: str | None = None) -> TelegramClient:
-    # device_model — так сессия будет подписана в «Устройствах» Telegram
     return TelegramClient(StringSession(session), API_ID, API_HASH,
                           device_model="Channel Cleaner Bot", app_version="1.0")
 
@@ -113,7 +109,7 @@ def new_client(session: str | None = None) -> TelegramClient:
 async def safe_edit(msg: Message, text: str, **kw):
     try:
         await msg.edit_text(text, **kw)
-    except TelegramBadRequest as e:  # «message is not modified» и т.п.
+    except TelegramBadRequest as e:
         if "not modified" not in str(e):
             await msg.answer(text, **kw)
 
@@ -166,8 +162,6 @@ async def cmd_logout(msg: Message, state: FSMContext):
     await msg.answer(await logout_text(msg.from_user.id), reply_markup=MAIN_GUEST)
 
 
-# ---------- вход по QR ----------
-
 def qr_png(url: str) -> bytes:
     buf = io.BytesIO()
     qrcode.make(url, box_size=8, border=2).save(buf, format="PNG")
@@ -183,7 +177,7 @@ async def qr_flow(uid: int, chat_id: int, state: FSMContext):
         caption = ("Отсканируй QR в Telegram на телефоне:\n"
                    "Настройки → Устройства → Подключить устройство.\n\n"
                    "Код обновляется сам, на вход ~3 минуты.")
-        for _ in range(6):  # QR живёт ~30 сек, обновляем до 6 раз
+        for _ in range(6):
             await safe_delete(photo_msg)
             photo_msg = await bot.send_photo(
                 chat_id, BufferedInputFile(qr_png(qr.url), "qr.png"), caption=caption)
@@ -316,7 +310,7 @@ async def got_session(msg: Message, state: FSMContext):
                                 reply_markup=MAIN_GUEST)
     await state.clear()
     await msg.answer(f"Сессия {kind} принята.")
-    imported.add(uid)  # до finish_login: если упадёт, выход не завершит чужую сессию
+    imported.add(uid)
     await finish_login(uid, msg.chat.id, client, from_upload=True)
 
 
@@ -327,11 +321,10 @@ async def do_logout(uid: int):
     for store in (clients, pending):
         client = store.pop(uid, None)
         if client and keep_alive:
-            # загруженная сессия — чужая, не убиваем её, просто отключаемся
             await client.disconnect()
         elif client:
             try:
-                await client.log_out()  # сессия пропадает и из «Устройств» в Telegram
+                await client.log_out()
             except Exception:
                 await client.disconnect()
 
@@ -353,8 +346,6 @@ async def logout_text(uid: int) -> str:
     return "Вышел из аккаунта, сессия удалена."
 
 
-# ---------- канал и чистка ----------
-
 async def need_client(cq: CallbackQuery) -> TelegramClient | None:
     client = clients.get(cq.from_user.id)
     if not client:
@@ -374,7 +365,6 @@ async def cb_channels(cq: CallbackQuery):
     if not chans:
         return await cq.message.answer(
             "Не нашёл каналов, где этот аккаунт может удалять посты.", reply_markup=MAIN_USER)
-    # get_peer_id даёт «помеченный» id вида -100…, по нему Telethon точно найдёт канал
     rows = [[(c.title[:40], f"ch:{utils.get_peer_id(c)}")] for c in chans[:50]]
     await cq.message.answer("Выбери канал:", reply_markup=kb(rows))
 
@@ -437,12 +427,11 @@ async def cb_confirm(cq: CallbackQuery):
         return
     token = cq.data.split(":")[1]
     plan = plans.get(uid)
-    # кнопка из старого сообщения не должна запустить план другого канала
     if not plan or plan.token != token:
         return await safe_edit(cq.message, "Этот прогон устарел, выбери канал заново.",
                                reply_markup=MAIN_USER)
     plans.pop(uid, None)
-    busy.add(uid)  # сразу, чтобы двойное нажатие не запустило второе удаление
+    busy.add(uid)
     msg = cq.message
     await safe_edit(msg, "🗑 Удаляю… 0%")
     last = [0]
@@ -451,7 +440,7 @@ async def cb_confirm(cq: CallbackQuery):
         pct = done * 100 // total
         if pct - last[0] >= 10 and done < total:
             last[0] = pct
-            try:  # сбой обновления прогресса не должен остановить удаление
+            try:
                 await safe_edit(msg, f"🗑 Удаляю… {done}/{total} сообщений ({pct}%)")
             except Exception:
                 pass
@@ -495,7 +484,7 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
-    except Exception as e:  # например, неверный токен — окно не должно просто закрыться
+    except Exception as e:
         log.exception("Бот остановился")
         print(f"\nОшибка: {e}\nПроверь настройки в {ENV_PATH}")
         wait_enter()

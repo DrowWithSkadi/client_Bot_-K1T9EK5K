@@ -1,7 +1,3 @@
-"""Импорт готовых сессий Telethon и Pyrogram (файл .session или строка).
-
-Всё приводится к Telethon StringSession, с которым работает бот.
-"""
 import base64
 import os
 import sqlite3
@@ -11,7 +7,6 @@ import tempfile
 from telethon.crypto import AuthKey
 from telethon.sessions import StringSession
 
-# Боевые дата-центры Telegram (те же адреса используют Telethon и Pyrogram)
 DC_IPS = {
     1: "149.154.175.53",
     2: "149.154.167.51",
@@ -38,7 +33,6 @@ def _to_telethon(dc_id: int, auth_key: bytes, ip: str | None = None, port: int =
 
 
 def from_file(data: bytes) -> tuple[str, str]:
-    """Файл .session (SQLite) → (строка Telethon, 'Telethon'|'Pyrogram')."""
     if not data.startswith(b"SQLite format 3"):
         raise SessionImportError("Это не файл .session (ожидается SQLite от Telethon или Pyrogram).")
     fd, path = tempfile.mkstemp(suffix=".session")
@@ -50,18 +44,16 @@ def from_file(data: bytes) -> tuple[str, str]:
             cols = {r[1] for r in con.execute("PRAGMA table_info(sessions)")}
             if not cols:
                 raise SessionImportError("В файле нет таблицы sessions.")
-            if "server_address" in cols:  # Telethon
+            if "server_address" in cols:
                 row = con.execute(
                     "SELECT dc_id, server_address, port, auth_key FROM sessions "
                     "WHERE auth_key IS NOT NULL").fetchone()
                 if not row:
                     raise SessionImportError("Сессия Telethon пустая (аккаунт не вошёл).")
                 dc, ip, port, key = row
-                # IPv6-адрес заменяем на IPv4 того же DC — так надёжнее
                 if ip and ":" in ip:
                     ip = None
                 return _to_telethon(dc, key, ip, port or 443), "Telethon"
-            # Pyrogram
             select = "dc_id, auth_key" + (", is_bot" if "is_bot" in cols else ", 0") + \
                      (", test_mode" if "test_mode" in cols else ", 0")
             row = con.execute(f"SELECT {select} FROM sessions").fetchone()
@@ -82,7 +74,6 @@ def from_file(data: bytes) -> tuple[str, str]:
 
 
 def from_string(text: str) -> tuple[str, str]:
-    """Строковая сессия Telethon или Pyrogram → (строка Telethon, тип)."""
     text = text.strip()
     if text.startswith("1"):
         try:
@@ -96,9 +87,9 @@ def from_string(text: str) -> tuple[str, str]:
     except Exception:
         raise SessionImportError("Не похоже на строку сессии.")
     formats = {
-        271: (">BI?256sQ?", lambda v: (v[0], v[2], v[3], v[5])),  # Pyrogram 2.x
-        263: (">B?256sI?", lambda v: (v[0], v[1], v[2], v[4])),   # старый Pyrogram
-        267: (">B?256sQ?", lambda v: (v[0], v[1], v[2], v[4])),   # старый Pyrogram, 64-бит id
+        271: (">BI?256sQ?", lambda v: (v[0], v[2], v[3], v[5])),
+        263: (">B?256sI?", lambda v: (v[0], v[1], v[2], v[4])),
+        267: (">B?256sQ?", lambda v: (v[0], v[1], v[2], v[4])),
     }
     if len(raw) not in formats:
         raise SessionImportError("Не похоже на строку сессии Telethon или Pyrogram.")
