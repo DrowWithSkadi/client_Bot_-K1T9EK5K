@@ -1,0 +1,6 @@
+aiogram>=3.10
+telethon>=1.36
+qrcode>=7.4
+pillow>=10.0
+python-dotenv>=1.0
+tzdata
