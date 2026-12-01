@@ -23,7 +23,7 @@ class Plan:
     delete_ids: list[int] = field(default_factory=list)
 
 
-async def admin_channels(client: TelegramClient, limit: int = 1000) -> list[Channel]:
+async def admin_channels(client: TelegramClient) -> list[Channel]:
     result = []
     async for dialog in client.iter_dialogs():
         ent = dialog.entity
@@ -31,8 +31,6 @@ async def admin_channels(client: TelegramClient, limit: int = 1000) -> list[Chan
             continue
         if ent.creator or (ent.admin_rights and ent.admin_rights.delete_messages):
             result.append(ent)
-            if len(result) >= limit:
-                break
     return result
 
 
