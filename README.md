@@ -42,7 +42,6 @@ Windows может показать «Windows защитила ваш компь
 | Строка | Что это | Где взять |
 |---|---|---|
 | `BOT_TOKEN` | токен бота — **единственное, что обязательно** | создать бота у [@BotFather](https://t.me/BotFather) |
-| `API_ID`, `API_HASH` | необязательно: свои ключи приложения (без них бот работает) | [my.telegram.org](https://my.telegram.org) → API development tools |
 | `TIMEZONE` | по какому времени считать дни | по умолчанию `Europe/Moscow` |
 | `ALLOWED_USERS` | кто может пользоваться ботом | свой Telegram ID через запятую; пусто — все |
 

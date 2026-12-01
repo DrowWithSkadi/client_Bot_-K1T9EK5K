@@ -28,9 +28,6 @@ BASE_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False)
 ENV_PATH = os.path.join(BASE_DIR, ".env")
 ENV_TEMPLATE = """# Токен бота от @BotFather
 BOT_TOKEN=
-# Необязательно: свои API_ID и API_HASH с https://my.telegram.org (можно оставить пустыми)
-API_ID=
-API_HASH=
 # По какому часовому поясу считать дни
 TIMEZONE=Europe/Moscow
 # Telegram ID тех, кому можно пользоваться ботом, через запятую (пусто - всем)
@@ -66,13 +63,11 @@ if not os.getenv("BOT_TOKEN", "").strip():
     setup_exit(f"В файле настроек не заполнен BOT_TOKEN (токен от @BotFather)\n{ENV_PATH}")
 _api_id = os.getenv("API_ID", "").strip()
 _api_hash = os.getenv("API_HASH", "").strip()
-if bool(_api_id) != bool(_api_hash):
-    setup_exit("API_ID и API_HASH заполняются вместе (или оба оставь пустыми).")
-if _api_id and not _api_id.isdigit():
-    setup_exit("API_ID должен быть числом (смотри my.telegram.org).")
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
-API_ID = int(_api_id) if _api_id else 36006609
-API_HASH = _api_hash or "721ff11ac659209f201ebbd8faa91576"
+if _api_id.isdigit() and _api_hash:
+    API_ID, API_HASH = int(_api_id), _api_hash
+else:
+    API_ID, API_HASH = 36006609, "721ff11ac659209f201ebbd8faa91576"
 TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Moscow"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 
