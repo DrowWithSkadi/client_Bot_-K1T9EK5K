@@ -16,7 +16,7 @@ from aiogram.types import (BotCommand, BufferedInputFile, CallbackQuery, ErrorEv
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 from dotenv import load_dotenv
 from telethon import TelegramClient, utils
-from telethon.errors import (PasswordHashInvalidError, RPCError,
+from telethon.errors import (FloodWaitError, PasswordHashInvalidError, RPCError,
                              SessionPasswordNeededError)
 from telethon.sessions import StringSession
 
@@ -104,6 +104,13 @@ def new_client(session: str | None = None) -> TelegramClient:
                           device_model="Channel Cleaner Bot", app_version="1.0")
 
 
+def wait_text(seconds: int) -> str:
+    minutes = (seconds + 59) // 60
+    if minutes < 60:
+        return f"{minutes} мин."
+    return f"{minutes // 60} ч. {minutes % 60} мин."
+
+
 async def safe_edit(msg: Message, text: str, **kw):
     try:
         await msg.edit_text(text, **kw)
@@ -135,8 +142,14 @@ async def on_error(event: ErrorEvent):
     chat_id = (upd.message and upd.message.chat.id) or \
               (upd.callback_query and upd.callback_query.message and
                upd.callback_query.message.chat.id)
-    if chat_id:
-        await bot.send_message(chat_id, f"⚠️ Ошибка: {event.exception}\nПопробуй ещё раз: /start")
+    if not chat_id:
+        return
+    if isinstance(event.exception, FloodWaitError):
+        text = (f"⏳ Telegram временно ограничил действия аккаунта. Попробуй через "
+                f"{wait_text(event.exception.seconds)}")
+    else:
+        text = f"⚠️ Ошибка: {event.exception}\nПопробуй ещё раз: /start"
+    await bot.send_message(chat_id, text)
 
 
 @dp.message(CommandStart())
@@ -254,7 +267,15 @@ async def got_password(msg: Message, state: FSMContext):
     try:
         await client.sign_in(password=pwd)
     except PasswordHashInvalidError:
-        return await msg.answer("❌ Неверный пароль, попробуй ещё раз.")
+        return await msg.answer("❌ Неверный пароль, попробуй ещё раз.\n"
+                                "Это облачный пароль из Telegram (Настройки → Конфиденциальность), "
+                                "не код из SMS.")
+    except FloodWaitError as e:
+        await drop_pending(uid)
+        await state.clear()
+        return await msg.answer(f"⏳ Слишком много попыток ввода пароля. Telegram разрешит "
+                                f"снова через {wait_text(e.seconds)}.\nПотом нажми /start и войди заново.",
+                                reply_markup=MAIN_GUEST)
     pending.pop(uid, None)
     await state.clear()
     await finish_login(uid, msg.chat.id, client)
