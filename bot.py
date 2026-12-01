@@ -114,6 +114,8 @@ async def start(msg: Message, state: FSMContext):
 
 @dp.message(Command("logout"))
 async def cmd_logout(msg: Message, state: FSMContext):
+    if msg.from_user.id in busy:
+        return await msg.answer("Сейчас идёт операция с каналом, дождись окончания.")
     await state.clear()
     await msg.answer(await logout_text(msg.from_user.id), reply_markup=MAIN_GUEST)
 
@@ -164,7 +166,12 @@ async def qr_flow(uid: int, chat_id: int, state: FSMContext):
         await bot.send_message(chat_id, f"Не получилось войти: {e}", reply_markup=MAIN_GUEST)
         return
     await safe_delete(photo_msg)
-    await finish_login(uid, chat_id, client)
+    try:
+        await finish_login(uid, chat_id, client)
+    except Exception as e:
+        log.exception("Ошибка после входа")
+        await bot.send_message(chat_id, f"Не получилось завершить вход: {e}",
+                               reply_markup=MAIN_GUEST)
 
 
 async def finish_login(uid: int, chat_id: int, client: TelegramClient, from_upload=False):
@@ -187,7 +194,14 @@ async def cb_login(cq: CallbackQuery, state: FSMContext):
         return await cq.message.answer("Аккаунт уже подключён.", reply_markup=MAIN_USER)
     if (t := login_tasks.get(uid)) and not t.done():
         return await cq.message.answer("QR уже отправлен выше, отсканируй его.")
+    await drop_pending(uid)
+    await state.clear()
     login_tasks[uid] = asyncio.create_task(qr_flow(uid, cq.message.chat.id, state))
+
+
+async def drop_pending(uid: int):
+    if old := pending.pop(uid, None):
+        await old.disconnect()
 
 
 @dp.message(Login.password)
@@ -211,10 +225,16 @@ async def got_password(msg: Message, state: FSMContext):
 @dp.callback_query(F.data == "upload")
 async def cb_upload(cq: CallbackQuery, state: FSMContext):
     await cq.answer()
+    if cq.from_user.id in clients:
+        return await cq.message.answer("Аккаунт уже подключён. Сначала выйди из него.",
+                                       reply_markup=MAIN_USER)
+    await drop_pending(cq.from_user.id)
     await state.set_state(Login.session)
     await cq.message.answer(
         "Отправь файл .session (Telethon или Pyrogram) или строку сессии текстом.\n"
-        "Сообщение с сессией я сразу удалю.\n\nОтмена: /start")
+        "Сообщение с сессией я сразу удалю.\n\n"
+        "⚠️ Пока бот работает, не запускай эту же сессию в другой программе: "
+        "Telegram может посчитать это дублированием и аннулировать её.\n\nОтмена: /start")
 
 
 @dp.message(Login.session)
@@ -250,6 +270,7 @@ async def got_session(msg: Message, state: FSMContext):
                                 reply_markup=MAIN_GUEST)
     await state.clear()
     await msg.answer(f"Сессия {kind} принята.")
+    imported.add(uid)  # до finish_login: если упадёт, выход не завершит чужую сессию
     await finish_login(uid, msg.chat.id, client, from_upload=True)
 
 
@@ -332,11 +353,13 @@ async def cb_keep(cq: CallbackQuery):
     try:
         await safe_edit(cq.message, "⏳ Собираю посты канала, это может занять минуту…")
         plan = await make_plan(client, int(ch), int(n), TZ)
-    except RPCError as e:
+    except Exception as e:
+        log.exception("Не удалось собрать посты")
         return await safe_edit(cq.message, f"Не удалось прочитать канал: {e}",
                                reply_markup=MAIN_USER)
     finally:
         busy.discard(uid)
+    plan.token = os.urandom(3).hex()
     plans[uid] = plan
     text = (f"📊 Пробный прогон «{plan.title}»\n"
             f"Оставлять по {plan.keep_per_day} в день\n\n"
@@ -348,7 +371,7 @@ async def cb_keep(cq: CallbackQuery):
     if plan.delete_posts == 0:
         return await safe_edit(cq.message, text + "\n\nУдалять нечего.", reply_markup=MAIN_USER)
     await safe_edit(cq.message, text, reply_markup=kb([
-        [("🗑 Удалить", "confirm")],
+        [("🗑 Удалить", f"confirm:{plan.token}")],
         [("🎲 Перемешать", f"keep:{ch}:{n}"), ("🔢 Другое число", f"ch:{ch}")],
         [("Отмена", "cancel")]]))
 
@@ -360,16 +383,20 @@ async def cb_cancel(cq: CallbackQuery):
     await safe_edit(cq.message, "Отменено.", reply_markup=MAIN_USER)
 
 
-@dp.callback_query(F.data == "confirm")
+@dp.callback_query(F.data.startswith("confirm:"))
 async def cb_confirm(cq: CallbackQuery):
     await cq.answer()
     uid = cq.from_user.id
     if not (client := await need_client(cq)):
         return
-    plan = plans.pop(uid, None)
-    if not plan:
-        return await safe_edit(cq.message, "План устарел, выбери канал заново.",
+    token = cq.data.split(":")[1]
+    plan = plans.get(uid)
+    # кнопка из старого сообщения не должна запустить план другого канала
+    if not plan or plan.token != token:
+        return await safe_edit(cq.message, "Этот прогон устарел, выбери канал заново.",
                                reply_markup=MAIN_USER)
+    plans.pop(uid, None)
+    busy.add(uid)  # сразу, чтобы двойное нажатие не запустило второе удаление
     msg = cq.message
     await safe_edit(msg, "🗑 Удаляю… 0%")
     last = [0]
@@ -378,12 +405,14 @@ async def cb_confirm(cq: CallbackQuery):
         pct = done * 100 // total
         if pct - last[0] >= 10 and done < total:
             last[0] = pct
-            await safe_edit(msg, f"🗑 Удаляю… {done}/{total} сообщений ({pct}%)")
+            try:  # сбой обновления прогресса не должен остановить удаление
+                await safe_edit(msg, f"🗑 Удаляю… {done}/{total} сообщений ({pct}%)")
+            except Exception:
+                pass
 
-    busy.add(uid)
     try:
         await execute_plan(client, plan, progress)
-    except RPCError as e:
+    except Exception as e:
         log.exception("Удаление прервано")
         return await msg.answer(f"⚠️ Удаление прервалось: {e}\nЧасть постов уже удалена. "
                                 "Можно выбрать канал заново и продолжить.",

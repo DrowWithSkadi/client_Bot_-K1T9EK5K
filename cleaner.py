@@ -16,6 +16,7 @@ class Plan:
     channel_id: int
     keep_per_day: int
     title: str = ""
+    token: str = ""           # чтобы кнопка «Удалить» запускала именно этот план
     total_posts: int = 0      # постов (альбом = 1 пост)
     days: int = 0
     keep_posts: int = 0
