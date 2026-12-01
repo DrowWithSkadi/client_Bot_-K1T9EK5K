@@ -87,6 +87,14 @@ imported: set[int] = set()
 class Login(StatesGroup):
     password = State()
     session = State()
+    search = State()
+
+
+# Список каналов аккаунта: uid -> [(peer_id, название)]. Чтобы не опрашивать
+# все диалоги заново при листании страниц.
+channel_cache: dict[int, list[tuple[int, str]]] = {}
+channel_filter: dict[int, str] = {}
+PAGE_SIZE = 8
 
 
 def kb(rows):
@@ -375,17 +383,111 @@ async def need_client(cq: CallbackQuery) -> TelegramClient | None:
     return client
 
 
+def filtered_channels(uid: int) -> list[tuple[int, str]]:
+    chans = channel_cache.get(uid, [])
+    flt = channel_filter.get(uid)
+    if flt:
+        chans = [(pid, title) for pid, title in chans if flt in title.lower()]
+    return chans
+
+
+def channels_kb(uid: int, page: int):
+    chans = filtered_channels(uid)
+    pages = max(1, (len(chans) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    rows = [[(title[:40] or "(без названия)", f"ch:{pid}")]
+            for pid, title in chans[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+    nav = []
+    if page > 0:
+        nav.append(("◀️", f"chpg:{page - 1}"))
+    if pages > 1:
+        nav.append((f"{page + 1}/{pages}", "noop"))
+    if page < pages - 1:
+        nav.append(("▶️", f"chpg:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    bottom = [("🔍 Поиск", "chsearch")]
+    if channel_filter.get(uid):
+        bottom.append(("✖️ Сброс", "chreset"))
+    rows.append(bottom)
+    rows.append([("⬅️ В меню", "menu")])
+    return kb(rows)
+
+
+def channels_text(uid: int) -> str:
+    total = len(channel_cache.get(uid, []))
+    flt = channel_filter.get(uid)
+    if flt:
+        found = len(filtered_channels(uid))
+        return f"Найдено {found} из {total}, фильтр «{flt}». Выбери канал:"
+    return f"Каналов с правом удаления: {total}. Выбери канал:"
+
+
 @dp.callback_query(F.data == "channels")
-async def cb_channels(cq: CallbackQuery):
+async def cb_channels(cq: CallbackQuery, state: FSMContext):
     await cq.answer()
+    await state.clear()
     if not (client := await need_client(cq)):
         return
+    uid = cq.from_user.id
+    channel_filter.pop(uid, None)
+    await safe_edit(cq.message, "⏳ Собираю список каналов, это может занять минуту…",
+                    reply_markup=None)
     chans = await admin_channels(client)
     if not chans:
-        return await cq.message.answer(
+        return await safe_edit(cq.message,
             "Не нашёл каналов, где этот аккаунт может удалять посты.", reply_markup=MAIN_USER)
-    rows = [[(c.title[:40], f"ch:{utils.get_peer_id(c)}")] for c in chans[:50]]
-    await cq.message.answer("Выбери канал:", reply_markup=kb(rows))
+    channel_cache[uid] = [(utils.get_peer_id(c), c.title or "") for c in chans]
+    await safe_edit(cq.message, channels_text(uid), reply_markup=channels_kb(uid, 0))
+
+
+@dp.callback_query(F.data.startswith("chpg:"))
+async def cb_channel_page(cq: CallbackQuery):
+    await cq.answer()
+    page = int(cq.data.split(":")[1])
+    await safe_edit(cq.message, channels_text(cq.from_user.id),
+                    reply_markup=channels_kb(cq.from_user.id, page))
+
+
+@dp.callback_query(F.data == "noop")
+async def cb_noop(cq: CallbackQuery):
+    await cq.answer()
+
+
+@dp.callback_query(F.data == "chsearch")
+async def cb_channel_search(cq: CallbackQuery, state: FSMContext):
+    await cq.answer()
+    await state.set_state(Login.search)
+    await cq.message.answer("Напиши часть названия канала, и я отфильтрую список.")
+
+
+@dp.message(Login.search)
+async def got_search(msg: Message, state: FSMContext):
+    await state.clear()
+    uid = msg.from_user.id
+    if uid not in channel_cache:
+        return await msg.answer("Список устарел, открой «Выбрать канал» заново.",
+                                reply_markup=MAIN_USER)
+    channel_filter[uid] = (msg.text or "").strip().lower()
+    if not filtered_channels(uid):
+        channel_filter.pop(uid, None)
+        return await msg.answer("Ничего не нашёл по такому запросу. Показываю весь список.",
+                                reply_markup=channels_kb(uid, 0))
+    await msg.answer(channels_text(uid), reply_markup=channels_kb(uid, 0))
+
+
+@dp.callback_query(F.data == "chreset")
+async def cb_channel_reset(cq: CallbackQuery):
+    await cq.answer()
+    channel_filter.pop(cq.from_user.id, None)
+    await safe_edit(cq.message, channels_text(cq.from_user.id),
+                    reply_markup=channels_kb(cq.from_user.id, 0))
+
+
+@dp.callback_query(F.data == "menu")
+async def cb_menu(cq: CallbackQuery):
+    await cq.answer()
+    await safe_edit(cq.message, "Что делаем?", reply_markup=MAIN_USER)
 
 
 @dp.callback_query(F.data.startswith("ch:"))
@@ -394,7 +496,17 @@ async def cb_channel(cq: CallbackQuery):
     ch = cq.data.split(":")[1]
     nums = [(str(n), f"keep:{ch}:{n}") for n in range(1, 11)]
     await safe_edit(cq.message, "Сколько постов оставлять в каждом дне?",
-                    reply_markup=kb([nums[:5], nums[5:], [("⬅️ Назад", "channels")]]))
+                    reply_markup=kb([nums[:5], nums[5:], [("⬅️ Назад", "chback")]]))
+
+
+@dp.callback_query(F.data == "chback")
+async def cb_channel_back(cq: CallbackQuery):
+    await cq.answer()
+    uid = cq.from_user.id
+    if uid not in channel_cache:
+        return await safe_edit(cq.message, "Список устарел, открой «Выбрать канал» заново.",
+                               reply_markup=MAIN_USER)
+    await safe_edit(cq.message, channels_text(uid), reply_markup=channels_kb(uid, 0))
 
 
 @dp.callback_query(F.data.startswith("keep:"))
