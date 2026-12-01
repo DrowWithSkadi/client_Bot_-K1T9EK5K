@@ -20,6 +20,7 @@ from telethon.errors import (PasswordHashInvalidError, RPCError,
 from telethon.sessions import StringSession
 
 from cleaner import Plan, admin_channels, execute_plan, make_plan
+from sessions import SessionImportError, from_file, from_string
 
 load_dotenv()
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -39,10 +40,12 @@ pending: dict[int, TelegramClient] = {}   # ждут облачный парол
 plans: dict[int, Plan] = {}
 login_tasks: dict[int, asyncio.Task] = {}
 busy: set[int] = set()                    # у кого сейчас идёт сбор/удаление
+imported: set[int] = set()                # вошли загруженной сессией (её не завершаем)
 
 
 class Login(StatesGroup):
     password = State()
+    session = State()
 
 
 def kb(rows):
@@ -50,13 +53,14 @@ def kb(rows):
         [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
 
 
-MAIN_GUEST = kb([[("🔑 Добавить аккаунт", "login")]])
+MAIN_GUEST = kb([[("🔑 Войти по QR-коду", "login")],
+                  [("📁 Загрузить сессию (Telethon / Pyrogram)", "upload")]])
 MAIN_USER = kb([[("📢 Выбрать канал", "channels")], [("🚪 Выйти из аккаунта", "logout")]])
 
 
-def new_client() -> TelegramClient:
+def new_client(session: str | None = None) -> TelegramClient:
     # device_model — так сессия будет подписана в «Устройствах» Telegram
-    return TelegramClient(StringSession(), API_ID, API_HASH,
+    return TelegramClient(StringSession(session), API_ID, API_HASH,
                           device_model="Channel Cleaner Bot", app_version="1.0")
 
 
@@ -104,15 +108,14 @@ async def start(msg: Message, state: FSMContext):
         await msg.answer(
             "Привет! Бот чистит канал: в каждом дне оставляет выбранное число случайных "
             "постов (от 1 до 10), остальное удаляет.\n\n"
-            "Сначала подключи аккаунт админа канала.",
+            "Подключи аккаунт админа канала: войди по QR или загрузи готовую сессию.",
             reply_markup=MAIN_GUEST)
 
 
 @dp.message(Command("logout"))
 async def cmd_logout(msg: Message, state: FSMContext):
     await state.clear()
-    await do_logout(msg.from_user.id)
-    await msg.answer("Вышел из аккаунта, сессия удалена.", reply_markup=MAIN_GUEST)
+    await msg.answer(await logout_text(msg.from_user.id), reply_markup=MAIN_GUEST)
 
 
 # ---------- вход по QR ----------
@@ -164,10 +167,13 @@ async def qr_flow(uid: int, chat_id: int, state: FSMContext):
     await finish_login(uid, chat_id, client)
 
 
-async def finish_login(uid: int, chat_id: int, client: TelegramClient):
+async def finish_login(uid: int, chat_id: int, client: TelegramClient, from_upload=False):
     if old := clients.pop(uid, None):
         await old.disconnect()
     clients[uid] = client
+    imported.discard(uid)
+    if from_upload:
+        imported.add(uid)
     me = await client.get_me()
     name = f"{me.first_name or ''} (@{me.username})" if me.username else (me.first_name or "")
     await bot.send_message(chat_id, f"✅ Вошёл как {name}", reply_markup=MAIN_USER)
@@ -202,11 +208,61 @@ async def got_password(msg: Message, state: FSMContext):
     await finish_login(uid, msg.chat.id, client)
 
 
+@dp.callback_query(F.data == "upload")
+async def cb_upload(cq: CallbackQuery, state: FSMContext):
+    await cq.answer()
+    await state.set_state(Login.session)
+    await cq.message.answer(
+        "Отправь файл .session (Telethon или Pyrogram) или строку сессии текстом.\n"
+        "Сообщение с сессией я сразу удалю.\n\nОтмена: /start")
+
+
+@dp.message(Login.session)
+async def got_session(msg: Message, state: FSMContext):
+    uid = msg.from_user.id
+    try:
+        if msg.document:
+            if msg.document.file_size and msg.document.file_size > 5 * 1024 * 1024:
+                raise SessionImportError("Файл слишком большой для сессии.")
+            buf = io.BytesIO()
+            await bot.download(msg.document, destination=buf)
+            session_str, kind = from_file(buf.getvalue())
+        elif msg.text and not msg.text.startswith("/"):
+            session_str, kind = from_string(msg.text)
+        else:
+            return await msg.answer("Пришли файл .session или строку сессии.")
+    except SessionImportError as e:
+        await safe_delete(msg)
+        return await msg.answer(f"❌ {e}\nПопробуй другой файл или /start.")
+    await safe_delete(msg)
+
+    client = new_client(session_str)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise SessionImportError("Сессия недействительна: её завершили или она устарела.")
+        me = await client.get_me()
+        if me.bot:
+            raise SessionImportError("Это сессия бота, а нужен аккаунт человека.")
+    except (SessionImportError, RPCError, OSError) as e:
+        await client.disconnect()
+        return await msg.answer(f"❌ {e}\nПопробуй другую сессию или войди по QR.",
+                                reply_markup=MAIN_GUEST)
+    await state.clear()
+    await msg.answer(f"Сессия {kind} принята.")
+    await finish_login(uid, msg.chat.id, client, from_upload=True)
+
+
 async def do_logout(uid: int):
     plans.pop(uid, None)
+    keep_alive = uid in imported
+    imported.discard(uid)
     for store in (clients, pending):
         client = store.pop(uid, None)
-        if client:
+        if client and keep_alive:
+            # загруженная сессия — чужая, не убиваем её, просто отключаемся
+            await client.disconnect()
+        elif client:
             try:
                 await client.log_out()  # сессия пропадает и из «Устройств» в Telegram
             except Exception:
@@ -218,8 +274,16 @@ async def cb_logout(cq: CallbackQuery):
     await cq.answer()
     if cq.from_user.id in busy:
         return await cq.message.answer("Сейчас идёт удаление, дождись окончания.")
-    await do_logout(cq.from_user.id)
-    await cq.message.answer("Вышел из аккаунта, сессия удалена.", reply_markup=MAIN_GUEST)
+    await cq.message.answer(await logout_text(cq.from_user.id), reply_markup=MAIN_GUEST)
+
+
+async def logout_text(uid: int) -> str:
+    was_imported = uid in imported
+    await do_logout(uid)
+    if was_imported:
+        return ("Отключился от аккаунта. Загруженная сессия осталась рабочей, "
+                "бот её больше не хранит. Завершить её можно в Telegram → Устройства.")
+    return "Вышел из аккаунта, сессия удалена."
 
 
 # ---------- канал и чистка ----------
