@@ -3,6 +3,7 @@ import asyncio
 import io
 import logging
 import os
+import subprocess
 import sys
 from zoneinfo import ZoneInfo
 
@@ -49,8 +50,8 @@ def wait_enter():
 def setup_exit(text: str):
     print("\n" + text + "\n")
     if os.name == "nt":
-        try:
-            os.startfile(ENV_PATH)  # откроет настройки в Блокноте
+        try:  # у .env нет программы по умолчанию — открываем прямо Блокнотом
+            subprocess.Popen(["notepad.exe", ENV_PATH])
         except OSError:
             pass
     wait_enter()
