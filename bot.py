@@ -274,7 +274,7 @@ async def got_password(msg: Message, state: FSMContext):
         await drop_pending(uid)
         await state.clear()
         return await msg.answer(f"⏳ Слишком много попыток ввода пароля. Telegram разрешит "
-                                f"снова через {wait_text(e.seconds)}.\nПотом нажми /start и войди заново.",
+                                f"снова через {wait_text(e.seconds)}\nПотом нажми /start и войди заново.",
                                 reply_markup=MAIN_GUEST)
     pending.pop(uid, None)
     await state.clear()
